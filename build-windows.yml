@@ -1,0 +1,43 @@
+name: بناء البرنامج
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: تنزيل ملفات المشروع
+        uses: actions/checkout@v4
+
+      - name: تجهيز .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: بناء نسخة ويندوز 64 بت
+        run: dotnet publish RawDevelopShell\RawDevelopShell.csproj -c Release -o publish
+
+      - name: تجهيز ملف مضغوط للتحميل
+        shell: pwsh
+        run: Compress-Archive -Path publish\* -DestinationPath RAW-Develop-Studio-win64.zip -Force
+
+      - name: رفع الملف (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAW-Develop-Studio-win64
+          path: RAW-Develop-Studio-win64.zip
+          if-no-files-found: error
+
+      - name: إنشاء نسخة للتحميل المباشر (Release)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" "RAW-Develop-Studio-win64.zip" --title "RAW Develop Studio - build ${{ github.run_number }}" --notes "Windows 64-bit build. Download the zip, unzip it, and run RAW Develop Studio.exe"
