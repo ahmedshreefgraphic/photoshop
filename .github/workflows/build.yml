@@ -1,0 +1,144 @@
+# يبني PhotoCraft من مصدره ويضيف محرر RAW Develop في قائمة Filter.
+#
+# الريبو ده مفيهوش كود PhotoCraft: الـ workflow بينزّل النسخة الأصلية من جيت هاب عند
+# الكوميت المثبّت تحت، وبيطبّق عليه ملف camera-raw.patch (وفيه محرر index.html جواه)،
+# وبعدها يبني البرنامج على سيرفرات جيت هاب وينزّل الملف المضغوط.
+name: Build PhotoCraft with RAW Develop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: بناء نسخة ويندوز
+    runs-on: windows-latest
+    timeout-minutes: 240
+    env:
+      PHOTOCRAFT_REPO: storytold/photocraft
+      # الكوميت المثبّت من PhotoCraft اللي الباتش متعمل عليه.
+      PHOTOCRAFT_COMMIT: 4e8c36ad600b1d362024c5079ffa221ab8f2e1ea
+      CRAFT_FONTS_COMMIT: cc9269cd8d8258785dac603fba3122e5d2556795
+      CRAFT_I18N_COMMIT: e56d26244bbac099bfd42e23fb12f78a4be418a7
+      RUST_TOOLCHAIN: 1.100.0
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+
+    steps:
+      - name: تنزيل ملفات الريبو
+        uses: actions/checkout@v4
+
+      - name: ضبط git (نهايات السطور والمسارات الطويلة)
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: تنزيل كود PhotoCraft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          curl.exe -L --retry 3 --fail --silent --show-error -o work\photocraft.tar.gz "https://codeload.github.com/$env:PHOTOCRAFT_REPO/tar.gz/$env:PHOTOCRAFT_COMMIT"
+          if ($LASTEXITCODE -ne 0) { throw 'تعذّر تنزيل PhotoCraft' }
+          tar -xzf work\photocraft.tar.gz -C work
+          if ($LASTEXITCODE -ne 0) { throw 'تعذّر فك الضغط' }
+          $dir = Get-ChildItem work -Directory | Where-Object { $_.Name -like 'photocraft-*' } | Select-Object -First 1
+          if (-not $dir) { throw 'مفيش فولدر PhotoCraft بعد فك الضغط' }
+          Move-Item -LiteralPath $dir.FullName -Destination src
+          Write-Output "كود PhotoCraft جاهز في src"
+
+      - name: تركيب محرر RAW Develop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location src
+          git apply --check --verbose ..\camera-raw.patch
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw 'الباتش مش راكب على النسخة دي من PhotoCraft' }
+          git apply --verbose ..\camera-raw.patch
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw 'تعذّر تطبيق الباتش' }
+          $hash = (Get-FileHash crates\ui-egui\assets\camera-raw.html -Algorithm SHA256).Hash
+          Write-Output "بصمة ملف المحرر: $hash"
+          Pop-Location
+
+      - name: تنزيل خطوط craft-fonts
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git clone --quiet --depth 1 https://github.com/storytold/craft-fonts.git craft-fonts
+          git -C craft-fonts fetch --quiet --depth 1 origin $env:CRAFT_FONTS_COMMIT
+          git -C craft-fonts checkout --quiet $env:CRAFT_FONTS_COMMIT
+
+      - name: تنزيل ترجمات craft-i18n
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git clone --quiet --depth 1 https://github.com/storytold/craft-i18n.git craft-i18n
+          git -C craft-i18n fetch --quiet --depth 1 origin $env:CRAFT_I18N_COMMIT
+          git -C craft-i18n checkout --quiet $env:CRAFT_I18N_COMMIT
+
+      - name: ضبط مسارات الخطوط والترجمات
+        shell: pwsh
+        run: |
+          if (Test-Path craft-fonts) {
+            "CRAFT_FONTS_DIR=$((Get-Location).Path)\craft-fonts" >> $env:GITHUB_ENV
+            "CRAFT_FONTS_REQUIRED=1" >> $env:GITHUB_ENV
+          }
+          if (Test-Path craft-i18n) {
+            "CRAFT_I18N_DIR=$((Get-Location).Path)\craft-i18n" >> $env:GITHUB_ENV
+            "CRAFT_I18N_REQUIRED=1" >> $env:GITHUB_ENV
+          }
+
+      - name: تركيب أدوات Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'تعذّر تنزيل Rust' }
+          rustup component add --toolchain $env:RUST_TOOLCHAIN clippy rustfmt
+          rustup target add --toolchain $env:RUST_TOOLCHAIN wasm32-unknown-unknown
+          rustc --version
+
+      - name: بناء البرنامج
+        shell: pwsh
+        run: |
+          $env:PHOTOCRAFT_BUILD_CHANNEL = 'stable'
+          $env:PHOTOCRAFT_BUILD_SHA = $env:PHOTOCRAFT_COMMIT
+          $env:PHOTOCRAFT_BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          # مكتبة C مدمجة في الملف نفسه: البرنامج مش محتاج يتثبّت عليه حاجة.
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          Push-Location src
+          cargo build --release --locked -p photocraft --target x86_64-pc-windows-msvc
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw 'البناء فشل — ابعت صورة من آخر سطور اللوج' }
+
+      - name: تجهيز الملف المضغوط
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'src\target\x86_64-pc-windows-msvc\release'
+          if (-not (Test-Path "$bin\photocraft.exe")) { throw 'مفيش photocraft.exe بعد البناء' }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item "$bin\photocraft.exe" out\
+          Copy-Item 'src\packaging\windows\portable.txt' out\
+          Compress-Archive -Path 'out\*' -DestinationPath 'PhotoCraft-RAW-win64.zip' -Force
+          Get-ChildItem out | Select-Object Name, Length
+
+      - name: رفع الملف كـ Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoCraft-RAW-win64
+          path: PhotoCraft-RAW-win64.zip
+          if-no-files-found: error
+
+      - name: عمل Release
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" PhotoCraft-RAW-win64.zip --title "PhotoCraft + RAW Develop - بناء ${{ github.run_number }}" --notes "البرنامج جاهز: فك الضغط وشغّل photocraft.exe. من قائمة Filter اختار RAW Develop Editor…"
